@@ -21,8 +21,11 @@ use futures::future;
 use openssl::ssl::{SslContext, SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode};
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
-use scylla::client::session_builder::SessionBuilder;
+use scylla::client::session_builder::{
+    ClientRoutesSessionBuilder, GenericSessionBuilder, SessionBuilder, SessionBuilderKind,
+};
 use scylla::client::{Compression, PoolSize};
+use scylla::client::client_routes::{ClientRoutesConfig, ClientRoutesProxy};
 use tracing_subscriber::EnvFilter;
 
 use cql_stress::configuration::{Configuration, OperationFactory};
@@ -123,29 +126,11 @@ async fn stop_on_signal(runner: Arc<RunController>) {
 }
 
 async fn prepare(args: Arc<ScyllaBenchArgs>, stats: Arc<ShardedStats>) -> Result<Configuration> {
-    let mut builder = SessionBuilder::new().known_nodes(&args.nodes);
-
-    builder = builder.pool_size(PoolSize::PerShard(args.shard_connection_count));
-
-    if !args.username.is_empty() && !args.password.is_empty() {
-        builder = builder.user(&args.username, &args.password);
-    }
-
-    if args.tls_encryption {
-        let ssl_ctx = generate_ssl_context(&args)?;
-        builder = builder.tls_context(Some(ssl_ctx));
-    }
-
-    if args.client_compression {
-        builder = builder.compression(Some(Compression::Snappy));
-    }
-
-    let default_exec_profile = ExecutionProfile::builder()
-        .load_balancing_policy(Arc::clone(&args.host_selection_policy))
-        .build();
-    builder = builder.default_execution_profile_handle(default_exec_profile.into_handle());
-
-    let session = builder.build().await?;
+    let session = if args.client_routes_connection_ids.is_empty() {
+        build_regular_session(&args).await?
+    } else {
+        build_client_routes_session(&args).await?
+    };
     let session = Arc::new(session);
 
     create_schema(&session, &args).await?;
@@ -161,6 +146,60 @@ async fn prepare(args: Arc<ScyllaBenchArgs>, stats: Arc<ShardedStats>) -> Result
         operation_factory,
         max_retries_per_op: args.max_retries_per_op as usize,
     })
+}
+
+async fn build_regular_session(args: &ScyllaBenchArgs) -> Result<Session> {
+    let mut builder = SessionBuilder::new().known_nodes(&args.nodes);
+
+    if args.tls_encryption {
+        let ssl_ctx = generate_ssl_context(args)?;
+        builder = builder.tls_context(Some(ssl_ctx));
+    }
+
+    configure_common(&mut builder, args);
+    Ok(builder.build().await?)
+}
+
+async fn build_client_routes_session(args: &ScyllaBenchArgs) -> Result<Session> {
+    let proxies: Vec<ClientRoutesProxy> = args
+        .client_routes_connection_ids
+        .iter()
+        .map(|id| ClientRoutesProxy::new_with_connection_id(id.clone()))
+        .collect();
+    let client_routes_config = ClientRoutesConfig::new(proxies)
+        .context("Failed to create ClientRoutesConfig")?;
+
+    // Note: TLS is not yet supported for ClientRoutes mode in the driver.
+    let mut builder = ClientRoutesSessionBuilder::new(client_routes_config)
+        .known_nodes(&args.nodes);
+
+    configure_common(&mut builder, args);
+    Ok(builder.build().await?)
+}
+
+fn configure_common(
+    builder: &mut GenericSessionBuilder<impl SessionBuilderKind>,
+    args: &ScyllaBenchArgs,
+) {
+    builder.config.connection_pool_size = PoolSize::PerShard(args.shard_connection_count);
+
+    if !args.username.is_empty() && !args.password.is_empty() {
+        builder.config.authenticator = Some(Arc::new(
+            scylla::authentication::PlainTextAuthenticator::new(
+                args.username.clone(),
+                args.password.clone(),
+            ),
+        ));
+    }
+
+    if args.client_compression {
+        builder.config.compression = Some(Compression::Snappy);
+    }
+
+    let default_exec_profile = ExecutionProfile::builder()
+        .load_balancing_policy(Arc::clone(&args.host_selection_policy))
+        .build();
+    builder.config.default_execution_profile_handle = default_exec_profile.into_handle();
 }
 
 fn generate_ssl_context(args: &ScyllaBenchArgs) -> Result<SslContext> {

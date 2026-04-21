@@ -70,6 +70,7 @@ pub(crate) struct ScyllaBenchArgs {
     pub hdr_latency_resolution: u64,
     pub hdr_latency_sig_fig: u64,
     pub validate_data: bool,
+    pub client_routes_connection_ids: Vec<String>,
 }
 
 pub(crate) enum ParseResult {
@@ -282,6 +283,12 @@ where
         "write meaningful data and validate while reading",
     );
 
+    let client_routes_connection_ids = flag.string_var(
+        "client-routes-connection-ids",
+        "",
+        "comma-separated list of client routes connection IDs (enables ClientRoutes mode)",
+    );
+
     let version_json_flag = flag.bool_var("version-json", false, "Show version in json format");
     let version_human_flag = flag.bool_var("version", false, "Show version (human readable)");
     let (parser, desc) = flag.build();
@@ -423,6 +430,14 @@ where
             hdr_latency_sig_fig,
             hdr_latency_resolution,
             validate_data: validate_data.get(),
+            client_routes_connection_ids: {
+                let s = client_routes_connection_ids.get();
+                if s.is_empty() {
+                    vec![]
+                } else {
+                    s.split(',').map(str::to_string).collect()
+                }
+            },
         })))
     }();
 
